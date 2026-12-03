@@ -1,0 +1,233 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ptqkit"
+dynamic = ["version"]
+description = "Post-training quantization of large MoE language models: one config per model, one command, local or S3"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "pyyaml>=6",
+    "ml_dtypes>=0.5",
+    "boto3>=1.34",
+]
+
+[project.optional-dependencies]
+# The MCP server (`ptq mcp`).
+mcp = ["mcp>=1.2"]
+# What the ModelOpt engine's helper steps need. NVIDIA ModelOpt itself is installed from its pinned
+# checkout: see docs/usage.md.
+modelopt = ["torch>=2.2", "safetensors>=0.4"]
+test = ["pytest>=8", "pytest-cov>=5", "moto[s3]>=5"]
+dev = [
+    "ptqkit[test,mcp]",
+    "ruff>=0.8",
+    "mypy>=1.13",
+    "import-linter>=2.1",
+    "pre-commit>=4",
+    "build>=1.2",
+    "types-PyYAML",
+]
+
+[project.scripts]
+ptq = "ptqkit.cli:main"
+
+# ---- build ------------------------------------------------------------------------------------------------------
+# The version is written once, in src/ptqkit/__init__.py. The wheel is the package folder as it is: the model
+# configs, the ModelOpt recipes, the report stylesheet and py.typed ship because they live in it.
+
+[tool.hatch.version]
+path = "src/ptqkit/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ptqkit"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src", "tests", "docs", "*.md",
+    "Makefile", "Dockerfile", ".dockerignore", ".editorconfig", ".pre-commit-config.yaml",
+]
+
+# ---- tests ------------------------------------------------------------------------------------------------------
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers --strict-config"
+xfail_strict = true
+markers = ["network: reads public checkpoints from Hugging Face"]
+
+[tool.coverage.run]
+source = ["ptqkit"]
+branch = true
+omit = [
+    # Run as child processes, under torch: covered by tests that start them, not by this measurement.
+    "*/engines/modelopt/dequant_fp8.py",
+    "*/engines/modelopt/derive_scales.py",
+    "*/engines/modelopt/cuda_div_semantics.py",
+    "*/ptqkit/__main__.py",
+]
+
+[tool.coverage.report]
+# Measured 89%. What is not measured runs in child processes: the ModelOpt steps (covered by the end-to-end test
+# in the image) and the worker processes of the MXFP4 conversion.
+fail_under = 85
+show_missing = true
+skip_covered = true
+exclude_also = ["if TYPE_CHECKING:", "raise NotImplementedError", "@abstractmethod"]
+
+# ---- lint and format --------------------------------------------------------------------------------------------
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+src = ["src", "tests"]
+extend-exclude = ["tests/legacy"] # the reference script the postprocess is tested against, kept verbatim
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F", # pycodestyle, pyflakes
+    "I",           # import order
+    "N",           # naming
+    "B",           # bugbear: likely bugs
+    "UP",          # modern syntax
+    "C4",          # comprehensions
+    "SIM",         # simplifications
+    "PT",          # pytest style
+    "S",           # security (bandit)
+    "RUF",
+    "TID",         # absolute imports only
+    "D1",          # every module, class and public function says what it is for
+    "C90",         # complexity
+    "PL",          # pylint: too many arguments, branches, statements
+    "ARG",         # unused arguments
+    "RET",         # return statements
+    "PIE", "PERF", "FURB", "ISC", # small inefficiencies and slips
+    "T20",         # print belongs to the command line
+    "ERA",         # no commented-out code
+    "A",           # no shadowing of builtins
+    "BLE",         # no bare `except Exception`
+    "DTZ",         # no naive datetimes
+    "PGH",         # no blanket noqa or type: ignore
+]
+ignore = [
+    "S603",    # subprocess with a list of arguments and no shell: every call here is that
+    "S607",    # git and nvidia-smi are found on PATH on purpose
+    "D105",    # magic methods say what they do by their name
+    "D107",    # __init__ is documented by its class
+    "PLR2004", # numbers of a format (16 weights per block, 4 bits) are named where they carry meaning
+    "PLC0415", # optional and heavy dependencies (boto3, ml_dtypes, mcp) are imported where they are used
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 12
+
+[tool.ruff.lint.pylint]
+max-args = 10           # in all; a long signature must be keyword-only past the fifth argument:
+max-positional-args = 5
+max-branches = 14
+max-statements = 60
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[tool.ruff.lint.pycodestyle]
+# The formatter wraps code at 100. Prose it does not wrap (comments, docstrings, messages) may run to 115.
+max-line-length = 115
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = [
+    "S101",    # asserts are what tests are made of
+    "S108",    # pytest's tmp_path is used; literal /nonexistent paths are deliberate
+    "S105",    # fake credentials for the S3 mock
+    "S103",    # a test makes a directory read-only and restores it
+    "PT011",   # match= is used where the message matters
+    "N806",
+    "D1",      # a test's name says what it checks
+    "PLR0913", "PLR0915", "C901",
+    "ARG",     # fixtures and stubs take arguments they do not use
+    "T20",
+]
+# Implementations of an interface that is documented where it is defined (Backend, Engine).
+"src/ptqkit/storage/local.py" = ["D102"]
+"src/ptqkit/storage/s3.py" = ["D102"]
+"src/ptqkit/storage/huggingface.py" = ["D102"]
+"src/ptqkit/engines/weight_only/engine.py" = ["D102"]
+"src/ptqkit/engines/modelopt/engine.py" = ["D102"]
+"src/ptqkit/engines/base.py" = ["ARG002"] # the default of an optional hook ignores its arguments
+"src/ptqkit/cli/commands.py" = ["T201"] # the command line prints its results
+"src/ptqkit/cli/main.py" = ["T201"]
+# Scripts run as child processes: their output is the parent's log.
+"src/ptqkit/engines/modelopt/dequant_fp8.py" = ["T201"]
+"src/ptqkit/engines/modelopt/derive_scales.py" = ["T201"]
+"src/ptqkit/engines/modelopt/cuda_div_semantics.py" = ["T201"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["ptqkit", "conftest"]
+
+# ---- types ------------------------------------------------------------------------------------------------------
+
+[tool.mypy]
+python_version = "3.10"
+files = ["src/ptqkit"]
+strict = true
+warn_unreachable = true
+enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
+
+[[tool.mypy.overrides]]
+# Optional or untyped dependencies.
+module = ["boto3.*", "botocore.*", "awscrt.*", "ml_dtypes.*", "safetensors.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# Optional dependencies whose own annotations are not this package's to check: torch is slow to analyse,
+# and mcp renamed its server class between 1.x and 2.x (both are supported).
+module = ["torch.*", "mcp.*"]
+follow_imports = "skip"
+ignore_missing_imports = true
+
+# ---- architecture -----------------------------------------------------------------------------------------------
+# docs/architecture.md explains the layers. `make imports` checks them.
+
+[tool.importlinter]
+root_package = "ptqkit"
+include_external_packages = true
+exclude_type_checking_imports = true
+
+[[tool.importlinter.contracts]]
+name = "A package imports only from the layers below it"
+type = "layers"
+layers = [
+    "ptqkit.cli",
+    "ptqkit.mcp_server",
+    "ptqkit.pipeline",
+    "ptqkit.report | ptqkit.verification",
+    "ptqkit.config",
+    "ptqkit.engines",
+    "ptqkit.checkpoint | ptqkit.storage | ptqkit.hardware",
+    "ptqkit.errors | ptqkit.logs",
+]
+
+[[tool.importlinter.contracts]]
+name = "The ptq process never imports torch: the steps that need it run as child processes"
+type = "forbidden"
+source_modules = [
+    "ptqkit.cli",
+    "ptqkit.mcp_server",
+    "ptqkit.pipeline",
+    "ptqkit.report",
+    "ptqkit.verification",
+    "ptqkit.config",
+    "ptqkit.checkpoint",
+    "ptqkit.storage",
+    "ptqkit.hardware",
+    "ptqkit.engines.base",
+    "ptqkit.engines.weight_only",
+    "ptqkit.engines.modelopt.engine",
+    "ptqkit.engines.modelopt.hf_ptq",
+    "ptqkit.engines.modelopt.postprocess",
+    "ptqkit.engines.modelopt.process",
+]
+forbidden_modules = ["torch", "safetensors", "transformers"]

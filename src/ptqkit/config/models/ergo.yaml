@@ -1,0 +1,49 @@
+# Amazon Ergo (Amazon-FMR): ErgoForCausalLM, 64 layers (1 dense, then 63 MoE layers with 256 routed experts each).
+# Experts are non-gated (up_proj, down_proj; ReLU^2) and stored fused and transposed: [experts, in, out].
+name: ergo
+title: Amazon Ergo
+match:
+  architectures: [ErgoForCausalLM]
+engine: weight_only # conversion from the weights alone, in this package; no ModelOpt, no calibration, CPU only
+source_formats: [bf16]
+
+# Tensor names (not module names): the fused expert tensors of every MoE layer.
+groups:
+  experts:
+    name: "layers.{L}.feed_forward.{P}_proj"
+    L: "num_dense_blocks..num_hidden_layers-1"
+    P: [up, down]
+
+recipes:
+  mxfp4:
+    title: "Amazon's release format (Amazon-FMR/Ergo): routed experts MXFP4, everything else unchanged"
+    out: mxfp4
+    mxfp4: [experts]
+    calibrated: false
+  # NVFP4 of the same tensors, in the same layout: `<name>` holds the codes, `<name>_scale` the block scales
+  # (E4M3, one per 16 inputs) and `<name>_scale_2` one float32 scale per expert. docs/models.md has the details.
+  nvfp4:
+    title: "Routed experts NVFP4 (weights only), everything else unchanged. No server loads this layout yet"
+    out: nvfp4
+    nvfp4_fused: [experts]
+    calibrated: false
+
+roles:
+  - { role: "Routed experts (layers 1-63)", match: '\.feed_forward\.(up|down)_proj' }
+  - { role: "Expert output norms", match: '\.feed_forward\.(shared_)?expert_output_norm\.' }
+  - { role: "Shared expert", match: '\.feed_forward\.shared_(up|down)_proj$' }
+  - { role: "Router", match: '\.feed_forward\.(gate_kernel|router_bias)$' }
+  - { role: "Dense MLP (layer 0)", match: '\.feed_forward\.(up|down)\.weight$' }
+  - { role: "Attention", match: '\.attention\.' }
+  - { role: "Embeddings", match: '^tok_embeddings\.' }
+  - { role: "Output head", match: '^output\.' }
+  - { role: "Norms and residual scales", match: "norm|residual" }
+
+validated:
+  notes: >-
+    mxfp4 reproduces Amazon-FMR/Ergo from Amazon-FMR/Ergo-bf16: every scale byte and FP4 code of the sampled
+    experts matches (ptqkit/engines/weight_only/mxfp4.py). nvfp4 has no release to compare with: Amazon
+    publishes none, and ModelOpt has no wrapper for Ergo's transposed, non-gated experts. Its numbers are
+    ModelOpt's NVFP4 weight quantization, byte for byte on a slice of Ergo's experts
+    (ptqkit/engines/weight_only/nvfp4.py); its layout is this package's.
+serving: "mxfp4: SGLang with Ergo support (sgl-project/sglang PR 54467) serves it like Amazon-FMR/Ergo. nvfp4: nothing loads it yet"

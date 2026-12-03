@@ -1,0 +1,32 @@
+# The `calibrated` recipe for GLM-5.2 and GLM-5.3: what `uncalibrated` quantizes (NVIDIA's experts-only NVFP4)
+# plus max calibration of the expert activations; FP8 KV in cast mode. Same quantized weights as `uncalibrated`;
+# only input_scale differs. Run with `ptq run --recipe calibrated` (docs/usage.md).
+# No KV scales on purpose: calibrated k_scale / v_scale make SGLang decode garbage after the first token.
+# Calibration with or without the KV quantizer gives the same input_scale values.
+# Base: modelopt_recipes/general/ptq/nvfp4_experts_only-kv_fp8.yaml (ModelOpt main ad9ea97a).
+# modelopt-schema: modelopt.recipe.config.ModelOptPTQRecipe
+imports:
+  base_disable_all: configs/ptq/units/base_disable_all
+  default_disabled_quantizers: configs/ptq/units/default_disabled_quantizers
+  nvfp4: configs/numerics/nvfp4
+  kv_fp8_cast: configs/ptq/units/kv_fp8_cast
+metadata:
+  description: >-
+    GLM-5.x, calibrated: NVFP4 W4A4 on routed experts only (layers 3-77), activations calibrated with
+    max; FP8 KV cache in cast mode (no KV scales). Same exclusions as the uncalibrated recipe /
+    nvidia/GLM-5.2-NVFP4.
+quantize:
+  algorithm:
+    method: max
+    layerwise: { enable: false }
+  quant_cfg:
+    - $import: base_disable_all
+    - quantizer_name: '*.experts.*weight_quantizer'
+      cfg:
+        $import: nvfp4
+    - quantizer_name: '*.experts.*input_quantizer'
+      cfg:
+        $import: nvfp4
+    - $import: kv_fp8_cast
+    - $import: default_disabled_quantizers
+    - { quantizer_name: 'model.layers.78.*', enable: false }

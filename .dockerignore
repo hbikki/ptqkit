@@ -1,0 +1,7 @@
+# The image is built from the package and its metadata only.
+*
+!pyproject.toml
+!README.md
+!src
+**/__pycache__
+**/*.egg-info

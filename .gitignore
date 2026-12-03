@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Environments
+.venv/
+.venv-*/
+venv/
+.env
+uv.lock
+
+# Tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.import_linter_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Editors and operating systems
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# What a run leaves behind: work directories, partial files, logs
+ptq-work/
+*.part
+*.log
+ptq-run.json
+
+# Checkpoints never belong in the repository
+*.safetensors

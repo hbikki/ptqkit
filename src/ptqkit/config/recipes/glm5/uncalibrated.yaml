@@ -1,0 +1,35 @@
+# The `uncalibrated` recipe for GLM-5.2 and GLM-5.3 (same architecture and tensor names): NVIDIA's GLM-5.2 recipe.
+# Routed experts to NVFP4, no activation calibration. On zai-org/GLM-5.2 BF16 it reproduces nvidia/GLM-5.2-NVFP4
+# byte for byte. Run with `ptq run --recipe uncalibrated` (docs/usage.md).
+# Base: modelopt_recipes/general/ptq/nvfp4_experts_only_input_scale1-kv_fp8_cast.yaml
+# (ModelOpt main ad9ea97a, 2026-09-29), plus an explicit MTP-layer exclusion for GLM-5.2.
+# modelopt-schema: modelopt.recipe.config.ModelOptPTQRecipe
+imports:
+  base_disable_all: configs/ptq/units/base_disable_all
+  default_disabled_quantizers: configs/ptq/units/default_disabled_quantizers
+  nvfp4: configs/numerics/nvfp4
+  kv_fp8_cast: configs/ptq/units/kv_fp8_cast
+metadata:
+  description: >-
+    GLM-5.x, uncalibrated: NVFP4 W4A4 on routed experts only (layers 3-77); expert input_scale pinned to 1.0
+    (constant amax 2688 = 6 x 448); FP8 KV cache in cast mode (constant amax, no calibration);
+    weight-only max calibration. Attention, indexer, shared experts, dense MLP 0-2, router,
+    MTP layer 78, embeddings and lm_head stay BF16. Must match nvidia/GLM-5.2-NVFP4.
+quantize:
+  algorithm:
+    method: max
+    layerwise: { enable: false }
+    # No activation statistics are needed: every activation quantizer is constant_amax/cast.
+    skip_forward_without_activation_calib: true
+  quant_cfg:
+    - $import: base_disable_all
+    - quantizer_name: '*.experts.*weight_quantizer'
+      cfg:
+        $import: nvfp4
+    - quantizer_name: '*.experts.*input_quantizer'
+      cfg:
+        $import: nvfp4
+        constant_amax: 2688.0 # -> exported input_scale == 1.0
+    - $import: kv_fp8_cast
+    - $import: default_disabled_quantizers # *lm_head*, *mlp.gate.*, *router*, ...
+    - { quantizer_name: 'model.layers.78.*', enable: false } # MTP/NextN layer stays BF16

@@ -1,0 +1,43 @@
+# The `mixed` recipe for GLM-5.2 and GLM-5.3: NVIDIA's recipe for nvidia/GLM-5.3-NVFP4, read from that release's
+# hf_quant_config.json and tensors. Mixed precision: NVFP4 experts and FP8 dense MLP. Run with
+# `ptq run --recipe mixed` (docs/usage.md), which calibrates on ModelOpt's default data, as NVIDIA's model card
+# states: cnn_dailymail + nemotron-post-training-dataset-v2, split evenly.
+#   - routed experts, layers 3-77: NVFP4 W4A4, group 16, calibrated input_scale
+#   - dense MLP, layers 0-2 (gate/up/down_proj): FP8 per-tensor weight and calibrated static input_scale
+#   - FP8 KV cache in cast mode: no k_scale / v_scale (NVIDIA's release has none either)
+#   - everything else BF16: attention, DSA indexer, shared experts, router, embeddings, lm_head, MTP layer 78
+# Exports quant_algo MIXED_PRECISION; SGLang serves it with --quantization modelopt_fp4 (it switches to modelopt_mixed).
+# modelopt-schema: modelopt.recipe.config.ModelOptPTQRecipe
+imports:
+  base_disable_all: configs/ptq/units/base_disable_all
+  default_disabled_quantizers: configs/ptq/units/default_disabled_quantizers
+  nvfp4: configs/numerics/nvfp4
+  fp8: configs/numerics/fp8
+  kv_fp8_cast: configs/ptq/units/kv_fp8_cast
+metadata:
+  description: >-
+    GLM-5.x, mixed precision (NVIDIA's GLM-5.3 recipe): NVFP4 W4A4 routed experts (layers 3-77) + FP8 per-tensor dense MLP
+    (layers 0-2), FP8 KV cache in cast mode, max calibration on cnn_dailymail + Nemotron-Post-Training-Dataset-v2.
+quantize:
+  algorithm:
+    method: max
+    layerwise: { enable: false }
+  quant_cfg:
+    - $import: base_disable_all
+    - quantizer_name: '*.experts.*weight_quantizer'
+      cfg:
+        $import: nvfp4
+    - quantizer_name: '*.experts.*input_quantizer'
+      cfg:
+        $import: nvfp4
+    # Layers 0-2 are the only dense layers, so these match their gate/up/down_proj and nothing else (no shared
+    # experts or router there). ptqkit.postprocess fails unless exactly these 9 projections are FP8.
+    - quantizer_name: 'model.layers.[0-2].mlp.*_proj.weight_quantizer'
+      cfg:
+        $import: fp8
+    - quantizer_name: 'model.layers.[0-2].mlp.*_proj.input_quantizer'
+      cfg:
+        $import: fp8
+    - $import: kv_fp8_cast
+    - $import: default_disabled_quantizers # *lm_head*, *mlp.gate.*, *router*, ...
+    - { quantizer_name: 'model.layers.78.*', enable: false } # MTP/NextN layer stays BF16

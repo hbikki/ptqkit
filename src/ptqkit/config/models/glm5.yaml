@@ -1,0 +1,86 @@
+# GLM-5.2 and GLM-5.3 (zai-org): GlmMoeDsaForCausalLM, 78 layers (3 dense, then 75 MoE layers with 256 routed
+# experts each) plus one MTP (next-token draft) layer at index 78. Same architecture and tensor names for both.
+name: glm5
+title: GLM-5.2 / GLM-5.3
+match:
+  architectures: [GlmMoeDsaForCausalLM]
+  num_hidden_layers: 78 # the ModelOpt recipes below name layer 78 (MTP) and layers 0-2 (dense)
+  first_k_dense_replace: 3
+  num_nextn_predict_layers: 1
+engine: modelopt
+source_formats: [bf16, fp8] # fp8: the block-FP8 Hugging Face export (128x128 blocks); dequantized to BF16 first
+kv_cache: FP8
+
+# Module groups a recipe can quantize. Ranges refer to config.json values.
+groups:
+  experts:
+    name: "model.layers.{L}.mlp.experts.{E}.{P}_proj"
+    L: "first_k_dense_replace..num_hidden_layers-1"
+    E: "0..n_routed_experts-1"
+    P: [gate, up, down]
+  dense_mlp:
+    name: "model.layers.{L}.mlp.{P}_proj"
+    L: "0..first_k_dense_replace-1"
+    P: [gate, up, down]
+
+# transformers never builds the MTP layer, so the export lacks it: copied from the source byte for byte, and
+# "model.layers.78*" is added to the exclude lists (SGLang asks about the fused prefix, which per-module entries miss).
+carry: ["model.layers.{num_hidden_layers}."]
+# SGLang fuses gate_proj and up_proj; a MIXED_PRECISION export needs entries under the fused name too.
+packed_modules: { gate_up_proj: [gate_proj, up_proj] }
+
+# `uncalibrated` is the base. Each other name says what its recipe adds to it.
+recipes:
+  uncalibrated:
+    title: "NVIDIA's GLM-5.2 recipe: routed experts NVFP4, activation scales fixed at 1.0 (no calibration)"
+    file: glm5/uncalibrated.yaml
+    out: nvfp4-uncalibrated
+    quant_algo: NVFP4
+    nvfp4: [experts]
+    calibrated: false
+    calib: { datasets: [cnn_dailymail], samples: [1], batch_size: 1 } # hf_ptq still reads one sample
+  calibrated:
+    title: "Routed experts NVFP4, activation scales calibrated on cnn_dailymail"
+    file: glm5/calibrated.yaml
+    out: nvfp4-calibrated
+    quant_algo: NVFP4
+    nvfp4: [experts]
+    calibrated: true
+    calib: { datasets: [cnn_dailymail], samples: [512] }
+  mixed:
+    title: "NVIDIA's GLM-5.3 recipe: experts NVFP4 + dense MLP FP8, calibrated on cnn_dailymail + Nemotron-v2"
+    file: glm5/mixed.yaml
+    out: nvfp4-mixed
+    quant_algo: MIXED_PRECISION
+    nvfp4: [experts]
+    fp8: [dense_mlp]
+    calibrated: true
+    calib: { datasets: [cnn_dailymail, nemotron-post-training-dataset-v2], samples: [512, 512] }
+  derived:
+    title: "Routed experts NVFP4 with the activation scales of the mixed recipe (no calibration run of its own)"
+    out: nvfp4-derived
+    quant_algo: NVFP4
+    nvfp4: [experts]
+    calibrated: true
+    derive: { base: uncalibrated, scales: mixed }
+
+# Groups of the before/after report; the first match wins.
+roles:
+  - { role: "MTP layer 78 (draft head)", match: '^model\.layers\.78\.' }
+  - { role: "Routed experts (layers 3-77)", match: '\.mlp\.experts\.\d+\.' }
+  - { role: "Dense MLP (layers 0-2)", match: '^model\.layers\.[0-2]\.mlp\.(gate|up|down)_proj\.' }
+  - { role: "Shared experts", match: '\.mlp\.shared_experts\.' }
+  - { role: "Router", match: '\.mlp\.gate\.' }
+  - { role: "DSA indexer", match: '\.self_attn\.indexer\.' }
+  - { role: "Attention", match: '\.self_attn\.' }
+  - { role: "Embeddings", match: '^model\.embed_tokens\.' }
+  - { role: "Output head", match: '^lm_head\.' }
+  - { role: "Layer norms", match: "norm" }
+
+validated:
+  modelopt: ad9ea97a4b03b17c1f3abae4c36c5677eb29be9c
+  notes: >-
+    The uncalibrated recipe on zai-org/GLM-5.2 BF16 reproduces nvidia/GLM-5.2-NVFP4 byte for byte, on GPU and
+    on CPU. The mixed recipe matches the tensor set and hf_quant_config.json structure of nvidia/GLM-5.3-NVFP4.
+    Served by SGLang 0.5.23.
+serving: "SGLang: --quantization modelopt_fp4 --kv-cache-dtype fp8_e4m3 (the mixed recipe loads as modelopt_mixed)"

@@ -1,0 +1,31 @@
+# The fast checks of `make check`, on every commit. Enable once per clone with `make hooks`.
+#
+# The hooks run the tools `make install` put in your environment, so a commit and `make check` use the same
+# versions and nothing is downloaded. Commit from that environment. The tests are not run here: `make check`.
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: ruff check (style, complexity, docstrings, common bugs)
+        entry: ruff check --force-exclude
+        language: system
+        types_or: [python, pyi]
+        require_serial: true
+      - id: ruff-format
+        name: ruff format
+        entry: ruff format --force-exclude
+        language: system
+        types_or: [python, pyi]
+        require_serial: true
+      - id: mypy
+        name: mypy (strict)
+        entry: mypy
+        language: system
+        pass_filenames: false
+        files: ^(src/|pyproject\.toml$)
+      - id: import-layers
+        name: import layers (a package imports only from the layers below it)
+        entry: lint-imports
+        language: system
+        pass_filenames: false
+        files: ^(src/|pyproject\.toml$)
