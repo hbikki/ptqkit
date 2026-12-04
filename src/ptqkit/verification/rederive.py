@@ -2,7 +2,8 @@
 
     NVFP4         block scales = E4M3(max|w| per 16 / (6 * weight_scale_2)); FP4 codes = nearest E2M1 of
                   w / scale
-    FP8           bytes = E4M3(BF16(w / weight_scale))
+    FP8           bytes = E4M3(BF16(w / weight_scale)), the scale as stored or rounded to BF16
+    Block FP8     block scales and E4M3 bytes, exactly (ptqkit.engines.modelopt.block_fp8)
     MXFP4         scale bytes and FP4 codes, exactly (ptqkit.engines.weight_only.mxfp4)
     NVFP4, fused  scale bytes and FP4 codes, exactly, given the expert's scale (ptqkit.engines.weight_only.nvfp4)
 
@@ -18,6 +19,7 @@ import numpy as np
 
 from ptqkit import checkpoint
 from ptqkit.checkpoint import Checkpoint
+from ptqkit.engines.modelopt import block_fp8
 from ptqkit.engines.weight_only import e2m1, mxfp4, nvfp4
 
 DEFAULT_ROWS = 256  # output rows of each compared module
@@ -87,6 +89,13 @@ def nvfp4_module(
     }
 
 
+def _fp8_bytes(weights: np.ndarray, divisor: np.ndarray | np.float32) -> np.ndarray:
+    """E4M3 bytes of BF16 weights divided by a scale: the quotient is rounded to BF16, then to FP8."""
+    quotient = checkpoint.f32(checkpoint.bf16_bits(weights / divisor), "BF16")
+    stored: np.ndarray = _e4m3(np.clip(quotient, -FP8_MAX, FP8_MAX)).view(np.uint8)
+    return stored
+
+
 def fp8_module(
     source: Checkpoint, output: Checkpoint, module: str, rows: int = DEFAULT_ROWS
 ) -> Measurement:
@@ -98,11 +107,35 @@ def fp8_module(
     w = checkpoint.f32(source.read(weight, 0, n_rows * n_in), info.dtype)
     stored = output.read(weight, 0, n_rows * n_in)
     scale = np.float32(output.scalar(module + ".weight_scale"))
-    as_bf16 = checkpoint.f32(checkpoint.bf16_bits(w / scale), "BF16")
-    expected = _e4m3(np.clip(as_bf16, -FP8_MAX, FP8_MAX)).view(np.uint8)
+    # An export divides the BF16 weights by the scale it stores in float32, or by that scale rounded to BF16,
+    # the dtype of the weights. Measured: ptqkit's exports, made on CPU, reproduce with the first on every
+    # byte, and nvidia/GLM-5.3-NVFP4 with the second. A byte differs between the two by one FP8 code at most.
+    divisors = (scale, checkpoint.f32(checkpoint.bf16_bits(scale), "BF16"))
     return {
-        "byte_match": float(np.mean(expected == stored)),
+        "byte_match": max(_share(_fp8_bytes(w, divisor) == stored) for divisor in divisors),
         "rel_error": _relative_error(checkpoint.f32(stored, "F8_E4M3") * scale, w),
+    }
+
+
+def fp8_block_module(
+    source: Checkpoint, output: Checkpoint, module: str, rows: int = DEFAULT_ROWS
+) -> Measurement:
+    """Re-derive the first rows of one block-FP8 module, in whole blocks, with their scales."""
+    weight = module + ".weight"
+    info = source.meta(weight)
+    n_out, n_in = info.shape
+    whole_blocks = max(block_fp8.BLOCK, rows // block_fp8.BLOCK * block_fp8.BLOCK)
+    n_rows = min(n_out, whole_blocks)
+    w = checkpoint.f32(source.read(weight, 0, n_rows * n_in), info.dtype).reshape(n_rows, n_in)
+    stored = output.read(weight, 0, n_rows * n_in).reshape(n_rows, n_in)
+    blocks_out, blocks_in = block_fp8.scale_shape((n_rows, n_in))
+    scales = output.read(weight + block_fp8.SCALE_SUFFIX, 0, blocks_out * blocks_in)
+    scales = scales.reshape(blocks_out, blocks_in)
+    expected, expected_scales = block_fp8.quantize(w)
+    return {
+        "scale_match": _share(expected_scales == scales),
+        "byte_match": float(np.mean(expected == stored)),
+        "rel_error": _relative_error(block_fp8.dequantize(stored, scales), w),
     }
 
 
@@ -198,6 +231,8 @@ def measure(
         return nvfp4_module(source, output, name, rows)
     if scheme == "fp8":
         return fp8_module(source, output, name, rows)
+    if scheme == "fp8_block":
+        return fp8_block_module(source, output, name, rows)
     if scheme == "mxfp4":
         return mxfp4_tensor(source, output, name, rng)
     if scheme == "nvfp4_fused":

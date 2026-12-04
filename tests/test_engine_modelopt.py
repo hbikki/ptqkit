@@ -12,13 +12,25 @@ import sys
 import numpy as np
 import pytest
 
-from conftest import GLM_CFG, bf16, read_json, tiny_glm, write_ckpt, write_json
+from conftest import (
+    GLM_CFG,
+    bf16,
+    flip_bit,
+    read_json,
+    tiny_glm,
+    write_ckpt,
+    write_json,
+    write_text,
+)
 from ptqkit import checkpoint as st
-from ptqkit import cli, config, report
+from ptqkit import cli, config, engines, report
 from ptqkit import verification as verify
-from ptqkit.engines.modelopt import hf_ptq, postprocess
-from ptqkit.errors import EngineError
+from ptqkit.engines import RunContext
+from ptqkit.engines.modelopt import block_fp8, hf_ptq, postprocess
+from ptqkit.errors import EngineError, UsageError
+from ptqkit.hardware import Plan
 from ptqkit.storage import Store
+from ptqkit.verification import rederive
 
 LEGACY = os.path.join(os.path.dirname(__file__), "legacy", "postprocess_legacy.py")
 # the legacy script counts on 75 x 256 x 3 expert projections
@@ -32,6 +44,7 @@ def _raw_export(tmp_path, mixed):
     two files that describe the source.
     """
     rng = np.random.default_rng(1)
+    attention = np.random.default_rng(2)
     src, exp, ql = {}, {}, {}
 
     def f32(value):
@@ -41,6 +54,7 @@ def _raw_export(tmp_path, mixed):
         p = f"model.layers.{layer}."
         t = {
             p + "self_attn.q_b_proj.weight": ("BF16", bf16(rng, 2, 4)),
+            p + "self_attn.o_proj.weight": ("BF16", bf16(attention, 130, 200)),
             p + "input_layernorm.weight": ("BF16", bf16(rng, 4)),
         }
         src.update(t)
@@ -190,7 +204,7 @@ def test_postprocess_matches_the_reference_script(tmp_path, recipe, scope, uncal
         k: v for k, v in want.items() if k != "added_exclude"
     }
     assert sorted(rep["added_exclude"]) == sorted(want["added_exclude"])
-    assert rep["carried"] == 2 + 256 * 3
+    assert rep["carried"] == 3 + 256 * 3
     assert "model.layers.78*" in new["quant"]["quantization"]["exclude_modules"]
     assert new["config"]["head_dim"] == 192
     if recipe == "mixed":
@@ -262,6 +276,46 @@ def test_verify_and_report_on_nvfp4_and_fp8(tmp_path, capsys):
     md = capsys.readouterr().out
     assert "**Result: FAIL**" in md
     assert f"{wrong['unchanged']['different_count']} differ, 0 missing" in md
+
+
+def test_fp8_bytes_reproduce_with_the_scale_as_stored_or_rounded_to_bf16(tmp_path):
+    """An export divides by the float32 scale it stores (ptqkit's, made on CPU) or by that scale rounded to
+    BF16 (nvidia/GLM-5.3-NVFP4). Both are quantized from the source; bytes made with another scale are not."""
+    rng = np.random.default_rng(6)
+    bits = bf16(rng, 64, 96)
+    weights = st.f32(bits, "BF16")
+    scale = np.float32(np.abs(weights).max() / 448)
+    rounded = st.f32(st.bf16_bits(scale), "BF16")
+    assert rounded != scale
+
+    def fp8(divisor):
+        quotient = st.f32(st.bf16_bits(weights / np.float32(divisor)), "BF16")
+        return st.e4m3_bits(np.clip(quotient, -448, 448))
+
+    stored = {
+        "as stored": fp8(scale),
+        "rounded to BF16": fp8(rounded),
+        "another": fp8(scale * 1.01),
+    }
+    # the two are not the same bytes
+    assert 0.9 < np.mean(stored["as stored"] == stored["rounded to BF16"]) < 1
+    name = "model.layers.0.mlp.down_proj"
+    shard = "model.safetensors"
+    source = write_ckpt(str(tmp_path / "src"), {shard: {name + ".weight": ("BF16", bits)}}, GLM_CFG)
+    matches = {}
+    for label, values in stored.items():
+        tensors = {
+            name + ".weight": ("F8_E4M3", values),
+            name + ".weight_scale": ("F32", np.array(scale, np.float32)),
+        }
+        out = write_ckpt(str(tmp_path / label.replace(" ", "-")), {shard: tensors}, GLM_CFG)
+        measured = rederive.fp8_module(
+            st.Checkpoint(Store(), source), st.Checkpoint(Store(), out), name
+        )
+        matches[label] = measured["byte_match"]
+        assert measured["rel_error"] < 0.04
+    assert (matches["as stored"], matches["rounded to BF16"]) == (1.0, 1.0)
+    assert matches["another"] < 0.9
 
 
 def test_calibration_data_resolution(tmp_path):
@@ -479,3 +533,193 @@ def test_dequant_fp8_matches_a_numpy_dequant(tmp_path):
     )
     assert refused.returncode == 1
     assert "only ours 0, only ref 1" in refused.stderr
+
+
+# ---- block FP8 of dense layers: the rule, and a recipe made from a finished output ----------------------
+
+BLOCK_FP8_REFERENCE = os.path.join(os.path.dirname(__file__), "fixtures", "block_fp8_reference.npz")
+O_PROJ = "model.layers.{}.self_attn.o_proj"
+
+
+def test_block_fp8_reproduces_sglangs_load_time_conversion():
+    """A 140 x 260 matrix (2 x 3 blocks, partial at both edges, one all zero) against the bytes and scales of
+    the torch code SGLang converts such a layer with at load, with the division a GPU does."""
+    reference = np.load(BLOCK_FP8_REFERENCE)
+    stored, scales = block_fp8.quantize(reference["weights"])
+    assert np.array_equal(stored, reference["stored"])
+    assert scales.tobytes() == reference["scales"].tobytes()
+    assert scales.shape == (2, 3) == tuple(block_fp8.scale_shape((140, 260)))
+    back = block_fp8.dequantize(stored, scales)
+    error = np.linalg.norm(back - reference["weights"]) / np.linalg.norm(reference["weights"])
+    assert 0.01 < error < 0.04
+
+
+def test_block_fp8_scale_and_rounding_rules():
+    w = np.zeros((129, 256), np.float32)
+    w[0, 0], w[1, 1], w[2, 2] = (
+        448,
+        -224,
+        1.0,
+    )  # block (0, 0): maximum 448, so scale 1 and the values as stored
+    w[5, 130] = 0.007  # block (0, 1): one weight, which becomes +448 of its block's scale
+    w[128, 3] = -3.5  # block (1, 0) is one row of the matrix; the rest of it is padding
+    stored, scales = block_fp8.quantize(w)
+    assert (stored.dtype, stored.shape, scales.dtype, scales.shape) == (
+        np.uint8,
+        (129, 256),
+        np.float32,
+        (2, 2),
+    )
+    values = st.f32(stored, "F8_E4M3")
+    assert (scales[0, 0], values[0, 0], values[1, 1], values[2, 2]) == (1, 448, -224, 1)
+    # A scale is the block's maximum times the float32 reciprocal of 448, as a GPU computes it
+    assert scales[0, 1] == np.float32(0.007) * (np.float32(1) / np.float32(448))
+    assert (values[5, 130], values[128, 3]) == (448, -448)
+    assert scales[1, 1] == np.float32(1e-12) * (
+        np.float32(1) / np.float32(448)
+    )  # an all-zero block
+    assert not values[:, 128:][w[:, 128:] == 0].any()
+    back = block_fp8.dequantize(stored, scales)
+    assert back[0, 0] == 448
+    assert back[128, 3] == pytest.approx(-3.5, rel=1e-6)
+
+
+def test_mixed_attention_is_made_from_a_finished_mixed_output(tmp_path):
+    src, exp = _raw_export(tmp_path, mixed=True)
+    model = config.load_all()["glm5"]
+    assert postprocess.run(src, exp, model, model.recipes["mixed"], FULL)["checks"]["fails"] == []
+    work = tmp_path / "work"
+    base = str(work / model.recipes["mixed"].out)
+    recipe = model.recipes["mixed-attention"]
+    out = str(work / recipe.out)
+    plan = Plan(device="cpu", batch_size=None, workers=1, offload_gib=0, need_ram=0, need_disk=0)
+    ctx = RunContext(model, FULL, "bf16", src, str(work), plan, bf16_dir=src)
+    engine = engines.get("modelopt")
+    os.makedirs(work)
+    with pytest.raises(UsageError, match=r"mixed-attention needs a finished .*nvfp4-mixed"):
+        engine.quantize(ctx, recipe, out)
+    shutil.move(exp, base)
+    write_json(os.path.join(base, "provenance.json"), {"recipe": "mixed"})
+    write_text(os.path.join(base, "REPORT.md"), "the report of the mixed run")
+    before = _state(base)
+
+    produced = engine.quantize(ctx, recipe, out)
+    assert produced["checks"]["fails"] == []
+    assert produced["checks"]["fp8_block_modules"] == 78
+    assert produced["block_fp8"] == {"block_fp8_modules": 78, "shards_rewritten": 1}
+    assert produced["derived_from"] == {"mixed": {"recipe": "mixed"}}
+    assert _state(base) == before  # the base output is read, never changed
+    source, base_ckpt, ck = (st.Checkpoint(Store(), d) for d in (src, base, out))
+    for layer in (0, 40, 77):
+        weight = O_PROJ.format(layer) + ".weight"
+        assert ck.meta(weight)[:2] == ("F8_E4M3", [130, 200])
+        assert ck.meta(weight + "_scale_inv")[:2] == ("F32", [2, 2])
+        stored, scales = block_fp8.quantize(st.f32(source.read(weight), "BF16").reshape(130, 200))
+        assert ck.raw(weight) == stored.tobytes()
+        assert ck.raw(weight + "_scale_inv") == scales.tobytes()
+    # The MTP layer keeps its output projection, in the shard postprocess carried it in: not rewritten
+    mtp = O_PROJ.format(78) + ".weight"
+    assert ck.meta(mtp)[:2] == ("BF16", [130, 200])
+    assert os.path.samefile(
+        os.path.join(out, ck.meta(mtp).file), os.path.join(base, ck.meta(mtp).file)
+    )
+    unchanged = [name for name in base_ckpt.weight_map if ".o_proj." not in name or name == mtp]
+    assert all(ck.meta(name)[:2] == base_ckpt.meta(name)[:2] for name in unchanged)
+    assert all(ck.raw(name) == base_ckpt.raw(name) for name in unchanged[::97])
+    index = read_json(os.path.join(out, st.INDEX))
+    assert (
+        set(index["weight_map"])
+        == set(ck.weight_map)
+        == set(base_ckpt.weight_map)
+        | {O_PROJ.format(layer) + ".weight_scale_inv" for layer in range(78)}
+    )
+    assert index["metadata"]["total_size"] == sum(h.nbytes for h in ck.all_meta().values())
+    # Listed for the server in both files, next to what mixed lists; the base's own records stay behind
+    entry = {"quant_algo": "FP8_PB_WO", "group_size": 128}
+    quantization = read_json(os.path.join(out, "hf_quant_config.json"))["quantization"]
+    described = read_json(os.path.join(out, "config.json"))["quantization_config"]
+    for layers in (quantization["quantized_layers"], described["quantized_layers"]):
+        assert layers[O_PROJ.format(77)] == entry
+        assert O_PROJ.format(78) not in layers
+        assert layers["model.layers.5.mlp.experts"] == {"quant_algo": "NVFP4", "group_size": 16}
+        assert len(layers) == len(before["quant"]["quantization"]["quantized_layers"]) + 78
+    assert described["config_groups"]["group_2"]["targets"] == sorted(
+        O_PROJ.format(n) for n in range(78)
+    )
+    assert quantization["quant_algo"] == "MIXED_PRECISION"
+    assert quantization["exclude_modules"] == before["quant"]["quantization"]["exclude_modules"]
+    assert {"provenance.json", "REPORT.md"}.isdisjoint(os.listdir(out))
+    assert "tokenizer.json" in os.listdir(out)
+    # A mixed output is not a mixed-attention one
+    fails = postprocess.run(src, base, model, recipe, FULL, check_only=True)["checks"]["fails"]
+    assert fails == [
+        (
+            "78 of 78 block-FP8 modules are not stored as E4M3 with block scales, or not listed as "
+            "FP8_PB_WO, e.g. model.layers.0.self_attn.o_proj"
+        )
+    ]
+    fails = postprocess.run(src, out, model, model.recipes["mixed"], FULL, check_only=True)[
+        "checks"
+    ]["fails"]
+    assert fails == [
+        (
+            "78 block-scale tensors outside the recipe's groups, e.g. "
+            "model.layers.0.self_attn.o_proj.weight_scale_inv"
+        )
+    ]
+
+
+def test_block_fp8_is_verified_against_the_source_and_reported(tmp_path, capsys):
+    src, base = tiny_glm(tmp_path)
+    write_json(
+        os.path.join(base, "hf_quant_config.json"),
+        {"quantization": {"quant_algo": "MIXED_PRECISION", "quantized_layers": {}}},
+    )
+    model = config.load_all()["glm5"]
+    recipe = model.recipes["mixed-attention"]
+    modules = model.members(recipe, "fp8_block", GLM_CFG)
+    out = str(tmp_path / "out")
+    assert block_fp8.convert(base, out, modules)["block_fp8_modules"] == 78
+    s, c = st.Checkpoint(Store(), src), st.Checkpoint(Store(), out)
+    v = verify.verify(s, c, model, recipe, GLM_CFG, samples=0, full=True)
+    assert v["fails"] == []
+    assert v["fp8_block"]["modules"] == v["fp8_block"]["compared"] == 78
+    assert (v["fp8_block"]["scale_match_min"], v["fp8_block"]["byte_match_min"]) == (1.0, 1.0)
+    assert 0.01 < v["fp8_block"]["rel_error_max"] < 0.05
+    assert v["nvfp4"]["compared"] == 450
+    assert v["unchanged"]["different"] == []
+
+    data = report.build(s, c, model, recipe, GLM_CFG, verification=v)
+    assert report.failures(data) == []
+    assert data["totals"]["quantized"] == {"nvfp4": 450, "fp8": 9, "fp8_block": 78}
+    group = next(g for g in data["by_role"] if g["role"] == "Attention output projections")
+    # 78 of them: the MTP layer's is in the MTP group, and stays BF16
+    assert (group["treatment"], group["tensors_before"], group["tensors_after"]) == (
+        "Block FP8",
+        78,
+        156,
+    )
+    # 8 bits per weight, and four float32 scales for 26,000 weights
+    assert group["bits_per_param"] == pytest.approx(8 + 4 * 32 / 26000)
+    assert next(g for g in data["by_role"] if g["role"] == "Attention")["treatment"] == "unchanged"
+    markdown = report.markdown(data)
+    assert "78 modules Block FP8" in markdown
+    assert "quantized to Block FP8" in markdown
+    assert "added: block scale, one per 128x128 weights (float32)" in markdown
+    assert "| Block FP8 modules " in markdown
+    page = report.render_html(data)
+    assert 'BF16</span> &rarr; <span class="tag quant">Block FP8</span>' in page
+    assert "Block FP8 modules" in page
+
+    # One stored byte of one module, then one block scale of another: both are found
+    flip_bit(c, O_PROJ.format(3) + ".weight")
+    fails = verify.verify(s, c, model, recipe, GLM_CFG, samples=0)["fails"]
+    assert len(fails) == 1
+    assert "fp8_block: byte match below 100.0000% in 1 of 78 compared" in fails[0]
+    flip_bit(c, O_PROJ.format(3) + ".weight")
+    flip_bit(c, O_PROJ.format(60) + ".weight_scale_inv", at=1)
+    fails = verify.verify(s, c, model, recipe, GLM_CFG, samples=0)["fails"]
+    assert any("fp8_block: scale match below" in fail for fail in fails)
+    # The base, which has no block FP8, is reported as the output of another recipe
+    assert cli.main(["report", "--src", src, "--ckpt", base, "--recipe", "mixed-attention"]) == 1
+    assert "fp8_block: the output does not hold what this recipe writes" in capsys.readouterr().out

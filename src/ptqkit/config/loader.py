@@ -70,7 +70,7 @@ def _parse_recipe(name: str, raw: Mapping[str, Any], config_dir: str) -> Recipe:
             derive = Derivation(**raw["derive"])
         except TypeError:
             raise ValueError(
-                "`derive` needs exactly `base` and `scales`, two recipe names"
+                "`derive` needs `base`, a recipe name, and may have `scales`, another"
             ) from None
     return Recipe(
         name=name,

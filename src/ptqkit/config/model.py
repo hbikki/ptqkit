@@ -32,15 +32,19 @@ class Calibration:
 
 @dataclass(frozen=True)
 class Derivation:
-    """A recipe built from two finished outputs: `base`, with the activation scales of `scales`."""
+    """A recipe built from finished outputs instead of a quantization run.
+
+    `base` is the output it starts from. With `scales`, it takes the activation scales of that output.
+    Without, it changes the format of some groups of `base`: the ones the recipe adds to the base's.
+    """
 
     base: str
-    scales: str
+    scales: str | None = None
 
     @property
-    def recipes(self) -> tuple[str, str]:
-        """The two recipes this one is built from."""
-        return (self.base, self.scales)
+    def recipes(self) -> tuple[str, ...]:
+        """The recipes this one is built from."""
+        return (self.base, self.scales) if self.scales else (self.base,)
 
 
 @dataclass(frozen=True)

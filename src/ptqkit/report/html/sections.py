@@ -15,6 +15,7 @@ _CHECK_LABELS = {
     "quant_algo": "Quantization algorithm the export declares",
     "nvfp4_modules": "NVFP4 modules found",
     "fp8_modules": "FP8 modules found",
+    "fp8_block_modules": "Block-FP8 modules the recipe asks for",
     "kv_scale_tensors": "KV-cache scale tensors (must be 0)",
 }
 

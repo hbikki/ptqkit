@@ -12,6 +12,8 @@ import numpy as np
 
 from ptqkit.checkpoint.dtypes import DTYPES, numel
 
+_COPY_CHUNK = 64 * 2**20
+
 
 class Writer:
     """Write one safetensors file tensor by tensor, in the order of `entries`.
@@ -71,6 +73,17 @@ class Writer:
         if self._written == declared:
             self._current, self._written = self._current + 1, 0
             self._skip_empty()
+
+    def copy(self, name: str, source: BinaryIO, offset: int, nbytes: int) -> None:
+        """The whole tensor, read from `nbytes` at `offset` of an open file, a chunk at a time."""
+        source.seek(offset)
+        remaining = nbytes
+        while remaining:
+            chunk = source.read(min(_COPY_CHUNK, remaining))
+            if not chunk:
+                raise ValueError(f"{name}: the file ends {remaining} bytes early")
+            self.write(name, chunk)
+            remaining -= len(chunk)
 
     def close(self) -> None:
         """Close the file. Raises ValueError if a declared tensor was not written in full."""

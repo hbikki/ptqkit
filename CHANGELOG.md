@@ -33,6 +33,11 @@ have it skip or reuse them.
 
 ### Added
 
+- `docs/examples/`: the report pages for the public GLM-5.2, GLM-5.3 and Ergo checkpoints.
+- GLM recipe `mixed-attention`: `mixed` with the attention output projections in block FP8, so a server runs
+  them as FP8 GEMMs without converting them at load. Made from a finished `mixed` output in minutes. The bytes
+  are those of SGLang's load-time conversion; no server has loaded the result yet. `docs/usage.md` has the
+  estimate behind the choice of layers.
 - Ergo recipe `nvfp4`: the routed experts to NVFP4 from the weights alone, in the layout of Amazon's MXFP4
   release with NVFP4's scales (`<name>_scale` in E4M3 per 16 weights, `<name>_scale_2` per expert). The numbers
   are ModelOpt's NVFP4 weight quantization, byte for byte. No server loads the layout yet:
@@ -64,6 +69,9 @@ A config that would have failed during a run now fails when it loads:
   now checks the recipe's groups.
 - `ptq report` with a recipe that did not make the checkpoint in `--ckpt` stopped with a Python traceback. It
   now reports the mismatch as a failed verification.
+- `ptq report` failed the FP8 modules of `nvidia/GLM-5.3-NVFP4` against their own source. That release divided
+  the weights by the scale rounded to BF16, where ptqkit's exports divide by the scale as stored. The
+  verification now accepts both.
 - The MCP server left a log file handle open for each run it started.
 - The CPU copy of ModelOpt's `hf_ptq.py` was rewritten on every run. It is now left alone when it is up to
   date, so a read-only ModelOpt checkout works after the first run.

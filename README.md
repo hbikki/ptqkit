@@ -9,6 +9,7 @@ recipe is validated against it.
 | Model             | Recipes                                          | Engine                        | Validated against                                                                                               |
 | ----------------- | ------------------------------------------------ | ----------------------------- | --------------------------------------------------------------------------------------------------------------- |
 | GLM-5.2 / GLM-5.3 | `uncalibrated`, `calibrated`, `mixed`, `derived` | NVIDIA ModelOpt (NVFP4, FP8)  | `uncalibrated` reproduces `nvidia/GLM-5.2-NVFP4` byte for byte; `mixed` matches `nvidia/GLM-5.3-NVFP4`'s layout |
+| GLM-5.2 / GLM-5.3 | `mixed-attention`                                | block FP8 of `mixed`'s `o_proj` | no release exists. Its bytes are those of SGLang's load-time conversion; not loaded in a server yet            |
 | Amazon Ergo       | `mxfp4`                                          | built in (weight-only)        | reproduces `Amazon-FMR/Ergo` from `Amazon-FMR/Ergo-bf16`: every sampled scale byte and FP4 code                 |
 | Amazon Ergo       | `nvfp4`                                          | built in (weight-only)        | no release exists. Its numbers are ModelOpt's NVFP4, byte for byte; its layout is not loaded by any server yet  |
 
@@ -35,6 +36,7 @@ command.
 | [docs/usage.md](docs/usage.md)                 | Installing, running by hand step by step, the image, every option, troubleshooting.   |
 | [docs/models.md](docs/models.md)               | Quantizing another model: the model config file, key by key.                          |
 | [docs/python-api.md](docs/python-api.md)       | Calling ptqkit from Python.                                                           |
+| [docs/examples/](docs/examples/README.md)      | Report pages for the public GLM-5.2, GLM-5.3 and Ergo checkpoints.                    |
 | [docs/architecture.md](docs/architecture.md)   | How the code is organized; adding an engine.                                          |
 | [CONTRIBUTING.md](CONTRIBUTING.md)             | Development setup, tests, conventions.                                                |
 | [CHANGELOG.md](CHANGELOG.md)                   | What changed between versions.                                                        |
@@ -74,7 +76,8 @@ extra: `pip install '.[mcp]'`. The image has it.
 | Weight-only engine, MXFP4 (Ergo)                          | Tested: a slice of Amazon's release bytes; a toy checkpoint end to end, local and S3        |
 | Weight-only engine, NVFP4 (Ergo)                          | Tested: ModelOpt's NVFP4 bytes for a slice of Ergo's experts; a toy checkpoint end to end. One whole expert of the public checkpoint was quantized: relative error 0.074, against 0.121 for MXFP4 |
 | The four GLM recipes (ModelOpt) through `ptq run`         | Tested end to end in the image, on CPU, on a tiny GLM-shaped checkpoint (`tests/e2e/`). All four outputs are byte-identical to those of the reference scripts this package grew out of, run in their own image |
-| Verification and report                                   | Tested on synthetic data; run on `Amazon-FMR/Ergo` (public) and on a GLM-5.3 `mixed` output on S3: pass |
+| `mixed-attention` (block FP8 of the attention output projections) | Tested: the rule against the torch code of SGLang's load-time conversion, byte for byte; a toy checkpoint; end to end in the image. Not loaded in SGLang yet, so its speed and quality are not measured |
+| Verification and report                                   | Tested on synthetic data; run on the public releases of Ergo, GLM-5.2 and GLM-5.3: pass ([pages](docs/examples/README.md)) |
 | Postprocess (ModelOpt exports)                            | Tested: the same output as the reference script in `tests/legacy/`                          |
 | Model configs given by path                               | Tested with a model the package does not know                                               |
 | Storage, hardware plan, smoke test, MCP                   | Tested (S3 writes against a mock, reads against real S3; MCP with `mcp` 1.x and 2.x)        |

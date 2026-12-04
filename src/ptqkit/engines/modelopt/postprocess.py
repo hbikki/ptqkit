@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any
 
 from ptqkit.checkpoint import Checkpoint, Writer
 from ptqkit.checkpoint.layout import CONFIG, INDEX
+from ptqkit.engines.modelopt import block_fp8
 from ptqkit.storage import Store
 
 if TYPE_CHECKING:
@@ -41,6 +42,7 @@ QUANT_CONFIG = "hf_quant_config.json"
 MIXED_PRECISION = "MIXED_PRECISION"
 NVFP4 = "nvfp4"
 FP8 = "fp8"
+FP8_BLOCK = "fp8_block"
 
 _AUXILIARY_FILES = (
     "tokenizer.json",
@@ -322,6 +324,76 @@ def _check_quantized_layers(
     return None
 
 
+def _check_block_fp8(
+    export: Checkpoint, quantization: Mapping[str, Any], modules: Sequence[str]
+) -> list[str]:
+    """Block-FP8 modules: are they E4M3 with block scales and a quantized_layers entry, and only they?"""
+    tensors = export.weight_map
+    layers = quantization.get("quantized_layers") or {}
+    scale_suffix = ".weight" + block_fp8.SCALE_SUFFIX
+    wrong = []
+    for module in modules:
+        weight, scale = module + ".weight", module + scale_suffix
+        declared = str((layers.get(module) or {}).get("quant_algo")).upper()
+        stored_right = (
+            weight in tensors
+            and scale in tensors
+            and export.meta(weight).dtype == block_fp8.E4M3
+            and export.meta(scale).shape == block_fp8.scale_shape(export.meta(weight).shape)
+        )
+        if not stored_right or declared != block_fp8.QUANT_ALGO:
+            wrong.append(module)
+    wanted = set(modules)
+    stray = [
+        name
+        for name in tensors
+        if name.endswith(scale_suffix) and name[: -len(scale_suffix)] not in wanted
+    ]
+    fails = []
+    if wrong:
+        fails.append(
+            f"{len(wrong)} of {len(modules)} block-FP8 modules are not stored as E4M3 with block "
+            f"scales, or not listed as {block_fp8.QUANT_ALGO}, e.g. {wrong[0]}"
+        )
+    if stray:
+        fails.append(
+            f"{len(stray)} block-scale tensors outside the recipe's groups, e.g. {stray[0]}"
+        )
+    return fails
+
+
+def _check_input_scales(
+    export: Checkpoint, modules: Sequence[str], calibrated: bool
+) -> tuple[dict[str, Any], list[str]]:
+    """The activation scales of the quantized modules: (how many, how many are 1.0, the median), what is wrong."""
+    tensors = export.weight_map
+    fails = []
+    input_scales = []
+    for module in modules:
+        if module + _INPUT_SCALE_SUFFIX not in tensors:
+            fails.append(f"no input_scale for {module}")
+            break
+        input_scales.append(export.scalar(module + _INPUT_SCALE_SUFFIX))
+    ones = sum(value == 1.0 for value in input_scales)
+    unusable = sum(not (math.isfinite(value) and value > 0) for value in input_scales)
+    if not calibrated and ones != len(input_scales):
+        fails.append(
+            f"uncalibrated recipe, but {len(input_scales) - ones} input_scale values are not 1.0"
+        )
+    if calibrated and (ones or unusable):
+        fails.append(
+            f"calibrated recipe, but {ones} input_scale values are 1.0 and {unusable} are not "
+            f"finite and > 0"
+        )
+    input_scales.sort()
+    stats = {
+        "n": len(input_scales),
+        "ones": ones,
+        "p50": input_scales[len(input_scales) // 2] if input_scales else None,
+    }
+    return stats, fails
+
+
 def check(
     export: Checkpoint,
     quantization: Mapping[str, Any],
@@ -366,37 +438,22 @@ def check(
         problem = _check_quantized_layers(quantization, model, recipe, want_nvfp4, want_fp8)
         if problem:
             fails.append(problem)
+    want_block = model.members(recipe, FP8_BLOCK, checkpoint_config)
+    fails += _check_block_fp8(export, quantization, want_block)
 
-    input_scales = []
-    for module in nvfp4 + fp8:
-        if module + _INPUT_SCALE_SUFFIX not in tensors:
-            fails.append(f"no input_scale for {module}")
-            break
-        input_scales.append(export.scalar(module + _INPUT_SCALE_SUFFIX))
-    ones = sum(value == 1.0 for value in input_scales)
-    unusable = sum(not (math.isfinite(value) and value > 0) for value in input_scales)
-    if not recipe.calibrated and ones != len(input_scales):
-        fails.append(
-            f"uncalibrated recipe, but {len(input_scales) - ones} input_scale values are not 1.0"
-        )
-    if recipe.calibrated and (ones or unusable):
-        fails.append(
-            f"calibrated recipe, but {ones} input_scale values are 1.0 and {unusable} are not "
-            f"finite and > 0"
-        )
-    input_scales.sort()
-    return {
+    input_scale, scale_fails = _check_input_scales(export, nvfp4 + fp8, recipe.calibrated)
+    fails += scale_fails
+    checks = {
         "quant_algo": quant_algo,
         "nvfp4_modules": len(nvfp4),
         "fp8_modules": len(fp8),
         "kv_scale_tensors": len(kv_scales),
-        "input_scale": {
-            "n": len(input_scales),
-            "ones": ones,
-            "p50": input_scales[len(input_scales) // 2] if input_scales else None,
-        },
+        "input_scale": input_scale,
         "fails": fails,
     }
+    if want_block:  # only where a recipe asks for it, so other reports stay as they were
+        checks["fp8_block_modules"] = len(want_block)
+    return checks
 
 
 # ---- all of it ---------------------------------------------------------------------------------

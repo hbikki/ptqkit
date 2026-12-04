@@ -7,7 +7,7 @@ import os
 import numpy as np
 import pytest
 
-from conftest import ERGO_CFG, bf16, read_json, write_ckpt
+from conftest import ERGO_CFG, bf16, flip_bit, read_json, write_ckpt
 from ptqkit import checkpoint as st
 from ptqkit import cli, config, verification
 from ptqkit.engines.weight_only import convert, e2m1, formats, mxfp4, nvfp4
@@ -127,16 +127,6 @@ def store_json(store, uri):
     return json.loads(store.read(uri))
 
 
-def _flip(ck, tensor, at=5, bit=0x10):
-    """Flip one bit of a tensor of a local checkpoint: of byte `at` of its data."""
-    info = ck.meta(tensor)
-    with open(os.path.join(ck.uri, info.file), "r+b") as file:
-        file.seek(info.offset + at)
-        byte = file.read(1)
-        file.seek(info.offset + at)
-        file.write(bytes([byte[0] ^ bit]))
-
-
 def test_run_on_a_toy_ergo_local(tiny_ergo, tmp_path, capsys):
     out = str(tmp_path / "out")
     assert _run("run", "--src", tiny_ergo, "--out", out, "--recipe", "mxfp4") == 0
@@ -213,7 +203,7 @@ def test_report_catches_a_flipped_byte_and_a_wrong_source(tiny_ergo, tmp_path, c
     assert "Routed experts (layers 1-63)" in md
     assert "**Result: PASS**" in md
     ck = st.Checkpoint(Store(), d)
-    _flip(ck, "layers.1.attention.wqkv.weight")  # an unchanged tensor
+    flip_bit(ck, "layers.1.attention.wqkv.weight")  # an unchanged tensor
     assert (
         _run(
             "report",
@@ -230,9 +220,9 @@ def test_report_catches_a_flipped_byte_and_a_wrong_source(tiny_ergo, tmp_path, c
         == 1
     )
     assert "unchanged tensors are not bit-identical" in capsys.readouterr().out
-    _flip(ck, "layers.1.attention.wqkv.weight")  # back
+    flip_bit(ck, "layers.1.attention.wqkv.weight")  # back
     for e in range(4):  # one FP4 code in every expert of one tensor
-        _flip(ck, "layers.2.feed_forward.down_proj", at=e * 64 * 16 + 3)
+        flip_bit(ck, "layers.2.feed_forward.down_proj", at=e * 64 * 16 + 3)
     assert (
         _run("report", "--src", tiny_ergo, "--ckpt", d, "--recipe", "mxfp4", "--samples", "0") == 1
     )
@@ -313,14 +303,14 @@ def test_nvfp4_report_catches_wrong_codes_scales_and_structure(tiny_ergo, tmp_pa
     ck = st.Checkpoint(Store(), d)
     name = "layers.2.feed_forward.down_proj"
     for expert in range(4):  # one FP4 code in every expert of one tensor
-        _flip(ck, name, at=expert * 64 * 16 + 3)
+        flip_bit(ck, name, at=expert * 64 * 16 + 3)
     assert _run(*report) == 1
     assert "nvfp4_fused: code match below" in capsys.readouterr().out
     for expert in range(
         4
     ):  # back, and now every expert's scale: half as large again, or two thirds
-        _flip(ck, name, at=expert * 64 * 16 + 3)
-        _flip(ck, name + "_scale_2", at=expert * 4 + 2, bit=0x40)
+        flip_bit(ck, name, at=expert * 64 * 16 + 3)
+        flip_bit(ck, name + "_scale_2", at=expert * 4 + 2, bit=0x40)
     assert _run(*report) == 1
     assert "nvfp4_fused: scale match below" in capsys.readouterr().out
     # An MXFP4 output is not an NVFP4 one, and the other way round
@@ -368,7 +358,7 @@ def test_verification_compares_a_run_of_inputs_anywhere_in_a_wide_expert(tmp_pat
     assert not any(fails(seed) for seed in seeds)
     # The code of input 400 of every output of every expert of one tensor, stored [experts, out 8, in/2 256]
     for row in range(2 * 8):
-        _flip(output, "layers.1.feed_forward.up_proj", at=row * 256 + 200)
+        flip_bit(output, "layers.1.feed_forward.up_proj", at=row * 256 + 200)
     found = [bool(fails(seed)) for seed in seeds]
     assert any(found)  # by a run of inputs that starts after the first
     assert not all(found)  # and not by one that ends before input 400

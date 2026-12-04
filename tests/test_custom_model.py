@@ -174,6 +174,24 @@ def test_config_mistakes_are_reported_with_the_file_name(tmp_path):
         load(mo)
     write_text(tmp_path / "my-recipe.yaml", "quantize: {}\n")
     assert load(mo).recipes["q"].file == str(tmp_path / "my-recipe.yaml")
+
+    # Block FP8 is made from a finished output: it needs a base, and a derivation needs something to do
+    def with_recipe(recipe):
+        return mo.replace(
+            "\nroles:", f"\n  r: {{ title: t, out: r, nvfp4: [experts], {recipe} }}\nroles:"
+        )
+
+    with pytest.raises(ValueError, match="made from a finished output"):
+        load(with_recipe("fp8_block: [experts]"))
+    with pytest.raises(ValueError, match="needs either `scales`"):
+        load(with_recipe("derive: { base: q }"))
+    with pytest.raises(ValueError, match="needs either `scales`"):
+        load(with_recipe("fp8_block: [experts], derive: { base: q, scales: q }"))
+    with pytest.raises(ModelConfigError, match="derives from recipes that are not defined"):
+        load(with_recipe("fp8_block: [experts], derive: { base: nope }"))
+    assert load(with_recipe("fp8_block: [experts], derive: { base: q }")).recipes[
+        "r"
+    ].depends_on == ("q",)
     with pytest.raises(ModelConfigError, match="recipe q needs `calib`"):
         load(mo.replace(", " + calib, ""))
     with pytest.raises(ModelConfigError, match="one `samples` count per dataset"):

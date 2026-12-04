@@ -226,6 +226,7 @@ source_modules = [
     "ptqkit.engines.base",
     "ptqkit.engines.weight_only",
     "ptqkit.engines.modelopt.engine",
+    "ptqkit.engines.modelopt.block_fp8",
     "ptqkit.engines.modelopt.hf_ptq",
     "ptqkit.engines.modelopt.postprocess",
     "ptqkit.engines.modelopt.process",

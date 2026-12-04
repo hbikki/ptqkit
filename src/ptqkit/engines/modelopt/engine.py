@@ -12,18 +12,19 @@ from typing import TYPE_CHECKING, Any
 
 from ptqkit.checkpoint.layout import PROVENANCE
 from ptqkit.engines.base import Engine, RunContext
-from ptqkit.engines.modelopt import hf_ptq, postprocess
+from ptqkit.engines.modelopt import block_fp8, hf_ptq, postprocess
 from ptqkit.engines.modelopt.process import run_logged
 from ptqkit.errors import EngineError, UsageError
 from ptqkit.hardware import GIB, Hardware, Plan, PlanRequest, with_disk_check
 
 if TYPE_CHECKING:
-    from ptqkit.config import Calibration, Derivation, Recipe
+    from ptqkit.config import Calibration, Derivation, Model, Recipe
 
 log = logging.getLogger(__name__)
 
 NVFP4 = "nvfp4"
 FP8 = "fp8"
+FP8_BLOCK = "fp8_block"
 BF16 = "bf16"
 BF16_FOLDER = "bf16"  # in the work directory: the BF16 form of a block-FP8 source
 DEQUANT_REPORT = "_dequant_report.json"  # written last by dequant_fp8: the BF16 form is complete
@@ -62,12 +63,23 @@ class ModelOptEngine(Engine):
     """NVFP4 and FP8 through NVIDIA ModelOpt's hf_ptq, calibrated or not."""
 
     name = "modelopt"
-    schemes = (NVFP4, FP8)
+    schemes = (NVFP4, FP8, FP8_BLOCK)
     weight_suffix = ".weight"  # groups name modules
 
     def validate_recipe(self, recipe: Recipe) -> None:
+        block_groups = recipe.groups(FP8_BLOCK)
         if recipe.derive:
+            if bool(recipe.derive.scales) == bool(block_groups):
+                raise ValueError(
+                    "`derive` needs either `scales`, a recipe to take activation scales from, or "
+                    "fp8_block groups to convert in the base's output: one of the two"
+                )
             return
+        if block_groups:
+            raise ValueError(
+                "has fp8_block groups, which are made from a finished output: add "
+                "`derive: { base: <recipe> }`"
+            )
         if not (recipe.file and os.path.isfile(recipe.file)):
             raise ValueError(
                 "needs `file`, a ModelOpt recipe next to the config file or among the recipes "
@@ -262,7 +274,8 @@ class ModelOptEngine(Engine):
     def _derive(
         self, ctx: RunContext, recipe: Recipe, derivation: Derivation, out_dir: str
     ) -> dict[str, Any]:
-        """A recipe built from two finished outputs: `base` with the expert input_scale tensors of `scales`."""
+        """A recipe built from finished outputs: `base`, with the expert input_scale tensors of `scales` or
+        with the recipe's fp8_block groups converted."""
         folders = {
             name: os.path.join(ctx.work_dir, ctx.model.recipes[name].out)
             for name in derivation.recipes
@@ -273,11 +286,34 @@ class ModelOptEngine(Engine):
                     f"{recipe.name} needs a finished {folder}: run its recipe first, "
                     "or in the same command"
                 )
-        base, scales = folders[derivation.base], folders[derivation.scales]
+        base = folders[derivation.base]
         shutil.rmtree(out_dir, ignore_errors=True)
+        if derivation.scales:
+            produced = self._take_scales(
+                recipe, ctx.model, base, folders[derivation.scales], out_dir
+            )
+        else:
+            produced = self._to_block_fp8(ctx, recipe, base, out_dir)
+        report = postprocess.run(
+            ctx.bf16_dir, out_dir, ctx.model, recipe, ctx.checkpoint_config, check_only=True
+        )
+        return {
+            "derived_from": {
+                name: _read_json(os.path.join(folder, PROVENANCE))
+                for name, folder in folders.items()
+            },
+            **produced,
+            "checks": report["checks"],
+        }
+
+    @staticmethod
+    def _take_scales(
+        recipe: Recipe, model: Model, base: str, scales: str, out_dir: str
+    ) -> dict[str, Any]:
+        """`base` with the expert input_scale tensors of `scales`, in a child process (it needs torch)."""
         # Matches the tensors of the quantized expert modules: "<module>." and whatever follows.
         expert_tensors = "|".join(
-            ctx.model.pattern(group).pattern.rstrip("$") + r"\." for group in recipe.groups(NVFP4)
+            model.pattern(group).pattern.rstrip("$") + r"\." for group in recipe.groups(NVFP4)
         )
         log.info("%s: derive from %s and %s", recipe.name, base, scales)
         command = [
@@ -288,14 +324,14 @@ class ModelOptEngine(Engine):
             "--expert-regex", expert_tensors,
         ]  # fmt: skip
         run_logged(command)
-        report = postprocess.run(
-            ctx.bf16_dir, out_dir, ctx.model, recipe, ctx.checkpoint_config, check_only=True
-        )
-        return {
-            "derived_from": {
-                name: _read_json(os.path.join(folder, PROVENANCE))
-                for name, folder in folders.items()
-            },
-            "derive": _read_json(os.path.join(out_dir, DERIVE_REPORT)),
-            "checks": report["checks"],
-        }
+        return {"derive": _read_json(os.path.join(out_dir, DERIVE_REPORT))}
+
+    @staticmethod
+    def _to_block_fp8(ctx: RunContext, recipe: Recipe, base: str, out_dir: str) -> dict[str, Any]:
+        """`base` with the modules of the recipe's fp8_block groups in block FP8."""
+        modules = ctx.model.members(recipe, FP8_BLOCK, ctx.checkpoint_config)
+        log.info("%s: %d modules of %s to block FP8", recipe.name, len(modules), base)
+        try:
+            return {"block_fp8": block_fp8.convert(base, out_dir, modules)}
+        except ValueError as error:
+            raise EngineError(f"{recipe.name}: {error}") from None

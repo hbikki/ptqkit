@@ -107,10 +107,11 @@ ergo: Amazon Ergo   engine weight_only, sources bf16
     nvfp4    -> nvfp4/       Routed experts NVFP4 (weights only), everything else unchanged. No server loads this layout yet
     serve:   mxfp4: SGLang with Ergo support (sgl-project/sglang PR 54467) serves it like Amazon-FMR/Ergo. nvfp4: nothing loads it yet
 glm5: GLM-5.2 / GLM-5.3   engine modelopt, sources bf16, fp8
-    uncalibrated -> nvfp4-uncalibrated/ NVIDIA's GLM-5.2 recipe: routed experts NVFP4, activation scales fixed at 1.0 (no calibration)
-    calibrated   -> nvfp4-calibrated/   Routed experts NVFP4, activation scales calibrated on cnn_dailymail
-    mixed        -> nvfp4-mixed/        NVIDIA's GLM-5.3 recipe: experts NVFP4 + dense MLP FP8, calibrated on cnn_dailymail + Nemotron-v2
-    derived      -> nvfp4-derived/      Routed experts NVFP4 with the activation scales of the mixed recipe (no calibration run of its own)
+    uncalibrated    -> nvfp4-uncalibrated/    NVIDIA's GLM-5.2 recipe: routed experts NVFP4, activation scales fixed at 1.0 (no calibration)
+    calibrated      -> nvfp4-calibrated/      Routed experts NVFP4, activation scales calibrated on cnn_dailymail
+    mixed           -> nvfp4-mixed/           NVIDIA's GLM-5.3 recipe: experts NVFP4 + dense MLP FP8, calibrated on cnn_dailymail + Nemotron-v2
+    derived         -> nvfp4-derived/         Routed experts NVFP4 with the activation scales of the mixed recipe (no calibration run of its own)
+    mixed-attention -> nvfp4-mixed-attention/ mixed, with the attention output projections in block FP8 (made from a finished mixed; no calibration run)
     serve:   SGLang: --quantization modelopt_fp4 --kv-cache-dtype fp8_e4m3 (the mixed recipe loads as modelopt_mixed)
 ```
 
@@ -123,8 +124,10 @@ model in later commands. ptqkit finds it from the checkpoint's `config.json`.
 | `calibrated`   | Routed experts to NVFP4            | cnn_dailymail                           | Calibration data                            |
 | `mixed`        | Experts to NVFP4, dense MLP to FP8 | cnn_dailymail and Nemotron-v2           | Calibration data                            |
 | `derived`      | Routed experts to NVFP4            | None of its own: takes `mixed`'s scales | Finished `uncalibrated` and `mixed` outputs |
+| `mixed-attention` | What `mixed` does, and the attention output projections to block FP8 | None of its own | A finished `mixed` output |
 
-`mixed` is mixed precision: two formats in one checkpoint.
+`mixed` is mixed precision: two formats in one checkpoint. `mixed-attention` adds a third for one kind of
+dense layer: see [its example](#mixed-attention-fp8-gemms-for-the-attention-output-projections).
 
 | Ergo recipe | Quantizes                | Calibration | Who loads the output                              |
 | ----------- | ------------------------ | ----------- | ------------------------------------------------- |
@@ -243,7 +246,8 @@ Every output folder has the report in three forms with the same content:
 
 Open `REPORT.html` first. It starts with the verdict, PASS or FAIL with the reasons, and then draws where the
 bytes went, the format change of each part of the model (`BF16 → NVFP4`), and the verification results. It
-follows your system's light or dark mode. These sections are from `REPORT.md` for the public Ergo release:
+follows your system's light or dark mode. [examples/](examples/README.md) has the pages for the public GLM-5.2,
+GLM-5.3 and Ergo checkpoints. These sections are from `REPORT.md` for the public Ergo release:
 
 ```text
 ## Summary
@@ -393,6 +397,54 @@ ptq run --src <source> --out s3://my-bucket/ptq/name/ --calib <dir> \
 
 `derived` is built from the `uncalibrated` and `mixed` outputs. If they are already complete under `--out`, name
 only `derived`: they are downloaded and reused.
+
+### `mixed-attention`: FP8 GEMMs for the attention output projections
+
+A `mixed` checkpoint keeps its attention projections and shared experts in BF16. A server can run them as FP8
+GEMMs if it quantizes them when it loads the checkpoint. `mixed-attention` stores one of them, `o_proj`, already
+quantized: E4M3 weights with one scale per 128x128 block, listed as `FP8_PB_WO` so SGLang's mixed-precision
+loader takes them as they are.
+
+```bash
+ptq run --src <source> --out s3://my-bucket/ptq/name/ --recipe mixed --recipe mixed-attention --calib <dir>
+```
+
+It is made from the weights of the finished `mixed` output, without a calibration run: minutes, not hours.
+If `mixed` is already complete under `--out`, name only `mixed-attention`. Shards without an `o_proj` are not
+rewritten. For GLM-5.3 the checkpoint gets 7.3 GiB smaller, 432.2 to 424.9 GiB; the point is the GEMM, not the
+size. [examples/glm-5.3-mixed-attention.html](examples/glm-5.3-mixed-attention.html) is its report for NVIDIA's
+public GLM-5.3 release.
+
+Why `o_proj` and not every dense layer: an FP8 GEMM saves time in proportion to inputs x outputs, and
+quantizing the layer's input activations costs time in proportion to inputs. A layer gains when its output is
+wide. This estimate spreads two measured numbers over the layers by those proportions (dense GEMMs 148 to
+83 ms, 13 ms of activation quantization, per 8K-token prefill step with every layer below converted):
+
+| Dense layer (GLM-5.2)                | Output width per GPU | GEMM time saved | Cost of casting | Net       |
+| ------------------------------------ | -------------------: | --------------: | --------------: | --------: |
+| `o_proj`                             |                 6144 |         39.9 ms |          6.7 ms |  +33.3 ms |
+| `q_b_proj`                           |                16384 |         13.3 ms |          0.8 ms |  +12.5 ms |
+| `q_a_proj` + `kv_a_proj_with_mqa`    |                 2624 |          6.4 ms |          2.5 ms |   +3.9 ms |
+| Shared experts, `down_proj`          |                 6144 |          1.2 ms |          0.2 ms |   +1.0 ms |
+| Dense MLP of layers 0 to 2           |                 6144 |          0.9 ms |          0.1 ms |   +0.7 ms |
+| Indexer `wq_b`                       |                 4096 |          0.9 ms |          0.2 ms |   +0.7 ms |
+| Shared experts, `gate_proj` + `up_proj` |              1024 |          2.4 ms |          2.4 ms |    0.0 ms |
+
+| Layer                             | In `mixed-attention` | Why                                                                |
+| --------------------------------- | :------------------: | ------------------------------------------------------------------ |
+| `o_proj`                          |         yes          | Two thirds of the gain, and no known cost elsewhere.               |
+| `q_b_proj`                        |          no          | A quarter of the gain when prefilling. But as FP8 it loses SGLang's low-latency BF16 path when decoding one request at a time, and a checkpoint cannot be FP8 on prefill workers only. |
+| `q_a_proj` + `kv_a_proj_with_mqa` |          no          | Narrow output for a wide input. It loses under plain tensor parallelism, where each GPU holds an eighth of the outputs. |
+| Shared experts                    |          no          | `gate_proj` + `up_proj` break even at best; `down_proj` gains 2%.  |
+| Dense MLP of layers 0 to 2        |       already        | `mixed` stores them as FP8.                                        |
+| Indexer `wq_b`                    |          no          | 1% of the gain.                                                    |
+
+The table is an estimate for a prefill worker with data-parallel attention, where a GPU holds whole attention
+layers and a quarter of each MLP. It ignores kernel launch costs and memory-bound decoding, so measure before
+relying on it. The layers left in BF16 can still be converted at load on the workers where that pays.
+
+To convert other layers, add a group for them in the model config and name it under `fp8_block`
+([models.md](models.md)).
 
 ### On GPUs
 
@@ -577,7 +629,7 @@ Under `--out`:
 | `fp8/` or `bf16/` (the source format) | With `--stage-inputs`   | A copy of the source. Complete when it has `_STAGED.json`.          |
 | `bf16/`                               | With `--stage-inputs`, FP8 source | The BF16 form the quantizer read.                         |
 
-Recipe folders: `nvfp4-uncalibrated/`, `nvfp4-calibrated/`, `nvfp4-mixed/`, `nvfp4-derived/` (GLM); `mxfp4/`, `nvfp4/` (Ergo).
+Recipe folders: `nvfp4-uncalibrated/`, `nvfp4-calibrated/`, `nvfp4-mixed/`, `nvfp4-derived/`, `nvfp4-mixed-attention/` (GLM); `mxfp4/`, `nvfp4/` (Ergo).
 
 Under `--work` (local scratch; safe to delete after a successful run). When `--out` is local and `--work` is not
 given, the work directory is `--out` itself, and these sit next to the outputs:
@@ -623,8 +675,13 @@ Work-directory disk, as `ptq doctor` computes it:
 | Each output                         | 0.31 x the BF16 size (GLM), 0.30 x (Ergo `mxfp4`), 0.32 x (Ergo `nvfp4`) |
 | Margin                              | 5% on top                                      |
 
-For scale: GLM-5.3 `mixed` took 8.6 hours on 96 CPUs. On CPU, ptqkit makes a ModelOpt export byte-identical to a
-GPU export.
+For scale: GLM-5.3 `mixed` took 8.6 hours on 96 CPUs.
+
+| ptqkit on CPU against NVIDIA's releases           | Result                                                                        |
+| ------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `uncalibrated` on GLM-5.2                         | Byte-identical to `nvidia/GLM-5.2-NVFP4`.                                     |
+| The NVFP4 experts of GLM-5.3                      | The experts of `nvidia/GLM-5.3-NVFP4` reproduce from the public BF16 on every sampled module, by the rule ptqkit's exports follow. |
+| The nine FP8 dense-MLP modules of GLM-5.3         | Derived the way ptqkit's CPU exports are, up to 2.4% of a module's bytes differ from the release's, by one FP8 code each. The release divided the weights by the scale rounded to BF16. ptqkit's exports divide by the scale as stored, in float32. `ptq report` accepts both. |
 
 ## Environment variables
 
@@ -674,7 +731,8 @@ verification run inside `ptq run`, and an output that fails either is not upload
 served model. For quality, run your own evaluation against the unquantized model.
 
 **Which GLM recipe should I use?** `mixed` is NVIDIA's recipe for GLM-5.3. `uncalibrated` is NVIDIA's recipe for
-GLM-5.2 and needs no calibration data.
+GLM-5.2 and needs no calibration data. `mixed-attention` is `mixed` with faster attention output projections on
+servers that run FP8 GEMMs; it has not been loaded in a server yet.
 
 **Which Ergo recipe should I use?** `mxfp4` to serve today: it is the format Amazon publishes and SGLang's
 Ergo support loads. `nvfp4` is closer to the original weights (relative error 0.074 against 0.121 on one expert

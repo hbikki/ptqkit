@@ -71,6 +71,21 @@ FP8 = Scheme(
     max_relative_error=0.08,
 )
 
+# The dense linears of a ModelOpt export, quantized from their weights after the export: see
+# ptqkit.engines.modelopt.block_fp8. The rule is this package's own arithmetic, so it reproduces exactly.
+# Measured on an attention output projection of GLM-5.2: relative error 0.026.
+FP8_BLOCK = Scheme(
+    name="fp8_block",
+    shown_as="Block FP8",
+    summary="Block FP8: E4M3 weights, one float32 scale per 128x128 block of a module's weight",
+    unit="modules",
+    scale_tensors=(
+        ScaleTensor(".weight_scale_inv", "block scale, one per 128x128 weights (float32)"),
+    ),
+    min_match=1.0,
+    max_relative_error=0.08,
+)
+
 MXFP4 = Scheme(
     name="mxfp4",
     summary="MXFP4: 4-bit E2M1 codes, power-of-two scale per 32 weights",
@@ -97,5 +112,7 @@ NVFP4_FUSED = Scheme(
     max_relative_error=0.2,
 )
 
-SCHEMES: dict[str, Scheme] = {scheme.name: scheme for scheme in (NVFP4, FP8, MXFP4, NVFP4_FUSED)}
+SCHEMES: dict[str, Scheme] = {
+    scheme.name: scheme for scheme in (NVFP4, FP8, FP8_BLOCK, MXFP4, NVFP4_FUSED)
+}
 LABELS = frozenset(scheme.label for scheme in SCHEMES.values())

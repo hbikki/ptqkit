@@ -14,6 +14,7 @@ ptq run    --model ./my-model.yaml --src s3://bucket/ckpt/ --out s3://bucket/ptq
 - [Reference: groups](#reference-groups)
 - [Reference: recipes](#reference-recipes)
 - [What each engine handles](#what-each-engine-handles)
+- [Block FP8 for dense layers](#block-fp8-for-dense-layers)
 - [The weight-only formats](#the-weight-only-formats)
 - [Checklist for a new model](#checklist-for-a-new-model)
 
@@ -132,6 +133,7 @@ recipes:
 | `out`                          | both        | yes                 | The output folder name under `--out`. |
 | `mxfp4` or `nvfp4_fused`       | weight_only | one of them         | The groups quantized to MXFP4, or to NVFP4 in the same layout. One format per recipe. |
 | `nvfp4`, `fp8`                 | modelopt    | at least one        | The groups quantized to NVFP4, and to FP8. |
+| `fp8_block`                    | modelopt    | no                  | Groups of dense linears converted to block FP8 from the weights of a finished output. Needs `derive.base`, without `derive.scales`. |
 | `file`                         | modelopt    | yes, unless derived | The ModelOpt recipe file that does the quantization. |
 | `quant_algo`                   | modelopt    | yes                 | What the export's `hf_quant_config.json` must say: `NVFP4`, `MIXED_PRECISION`. |
 | `calibrated`                   | both        | no (`false`)        | Whether activation scales are calibrated. The checks expect 1.0 everywhere when `false`. |
@@ -139,7 +141,8 @@ recipes:
 | `calib.samples`                | modelopt    | yes, unless derived | Samples per dataset, one count per dataset. |
 | `calib.seq_len`                | modelopt    | no (512)            | Calibration sequence length. |
 | `calib.batch_size`             | modelopt    | no (the plan's)     | Calibration batch size. |
-| `derive.base`, `derive.scales` | modelopt    | no                  | Build this recipe from two finished outputs: `base`'s checkpoint with the expert activation scales of `scales`. No calibration run. |
+| `derive.base`                  | modelopt    | no                  | Build this recipe from the finished output of the recipe `base` instead of a quantization run. |
+| `derive.scales`                | modelopt    | no                  | With `derive.base`: take the expert activation scales of this recipe's finished output. Without it, the recipe's `fp8_block` groups are converted in the base's output. |
 
 The groups a recipe names and the ModelOpt recipe file must agree: the structure checks compare what ModelOpt
 quantized with what the groups say, module for module.
@@ -173,6 +176,26 @@ run the model, so it needs no wrapper: it quantizes from the weights alone, with
 Check the serving side too. A checkpoint is only useful in a format the server loads. Ergo's `mxfp4` recipe
 writes the format Amazon publishes, which SGLang's Ergo support loads. Its `nvfp4` recipe writes a layout that
 no server loads yet.
+
+## Block FP8 for dense layers
+
+The ModelOpt engine can add one more format to a finished MIXED_PRECISION output: block FP8 for dense linears
+the export left in BF16. It works from the weights alone, like the weight-only engine, so it runs in minutes.
+
+| In the output                | Content                                                                    |
+| ---------------------------- | -------------------------------------------------------------------------- |
+| `<module>.weight`            | F8_E4M3 `[out, in]`                                                        |
+| `<module>.weight_scale_inv`  | F32 `[ceil(out/128), ceil(in/128)]`: a weight is the stored value x its block's scale |
+| `quantized_layers[<module>]` | `{ "quant_algo": "FP8_PB_WO", "group_size": 128 }`, in `hf_quant_config.json` and `config.json` |
+
+A block's scale is the largest magnitude in it, divided by 448. This is the layout of the block-FP8 Hugging Face
+exports of GLM, and the rule is the one SGLang applies when it converts such a layer at load: every byte equals
+that conversion's, as a GPU computes it. Activations are not quantized in the checkpoint; the server does that
+as it runs.
+
+A recipe asks for it with `fp8_block: [<groups>]` and `derive: { base: <recipe> }`. `mixed-attention` in
+`glm5.yaml` is the example, and [usage.md](usage.md#mixed-attention-fp8-gemms-for-the-attention-output-projections)
+says which layers are worth it.
 
 ## The weight-only formats
 

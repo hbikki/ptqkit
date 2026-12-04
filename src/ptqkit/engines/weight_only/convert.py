@@ -27,7 +27,6 @@ from ptqkit.engines.weight_only.formats import FORMATS, WeightFormat
 log = logging.getLogger(__name__)
 
 _SOURCE_DTYPE = "BF16"
-_COPY_CHUNK = 64 * 2**20
 _PARTIAL_SUFFIX = ".part"  # a shard being written; renamed when whole
 _PROGRESS_EVERY = 8  # shards between progress lines
 _MAX_FAILURES_REPORTED = 20
@@ -86,12 +85,7 @@ def convert_shard(
             entry = header.tensors[name]
             begin, end = entry["data_offsets"]
             if name not in experts:
-                source.seek(header.data_start + begin)
-                remaining = end - begin
-                while remaining:
-                    chunk = source.read(min(_COPY_CHUNK, remaining))
-                    out.write(name, chunk)
-                    remaining -= len(chunk)
+                out.copy(name, source, header.data_start + begin, end - begin)
                 stats["copied"] += 1
                 continue
             bits = np.memmap(src, np.uint16, "r", header.data_start + begin, tuple(entry["shape"]))

@@ -22,6 +22,11 @@ groups:
     name: "model.layers.{L}.mlp.{P}_proj"
     L: "0..first_k_dense_replace-1"
     P: [gate, up, down]
+  # The attention output projection of every layer but the MTP layer: the largest dense matrix of a layer
+  # (16384 -> 6144 in GLM-5.2), and the dense layer that gains most from an FP8 GEMM. See mixed-attention below.
+  attention_out:
+    name: "model.layers.{L}.self_attn.o_proj"
+    L: "0..num_hidden_layers-1"
 
 # transformers never builds the MTP layer, so the export lacks it: copied from the source byte for byte, and
 # "model.layers.78*" is added to the exclude lists (SGLang asks about the fused prefix, which per-module entries miss).
@@ -63,6 +68,23 @@ recipes:
     nvfp4: [experts]
     calibrated: true
     derive: { base: uncalibrated, scales: mixed }
+  # mixed, with o_proj in block FP8 (E4M3 weights, one scale per 128x128 block), so the server runs it as an FP8
+  # GEMM without converting it at load. It is made from the weights of a finished `mixed` output in minutes.
+  # Why o_proj alone: an FP8 GEMM saves time in proportion to in x out, and quantizing its input activations
+  # costs time in proportion to in, so a layer gains when its output is wide. By that estimate o_proj holds two
+  # thirds of what the dense layers can gain. q_b_proj holds a quarter, but as FP8 it loses SGLang's low-latency
+  # BF16 path when decoding one request at a time, and a checkpoint cannot be FP8 on prefill workers only. The
+  # fused q_a/kv_a projection, the shared experts' gate/up and the indexer gain little or lose.
+  # docs/usage.md has the numbers.
+  mixed-attention:
+    title: "mixed, with the attention output projections in block FP8 (made from a finished mixed; no calibration run)"
+    out: nvfp4-mixed-attention
+    quant_algo: MIXED_PRECISION
+    nvfp4: [experts]
+    fp8: [dense_mlp]
+    fp8_block: [attention_out]
+    calibrated: true
+    derive: { base: mixed }
 
 # Groups of the before/after report; the first match wins.
 roles:
@@ -72,6 +94,7 @@ roles:
   - { role: "Shared experts", match: '\.mlp\.shared_experts\.' }
   - { role: "Router", match: '\.mlp\.gate\.' }
   - { role: "DSA indexer", match: '\.self_attn\.indexer\.' }
+  - { role: "Attention output projections", match: '\.self_attn\.o_proj\.' }
   - { role: "Attention", match: '\.self_attn\.' }
   - { role: "Embeddings", match: '^model\.embed_tokens\.' }
   - { role: "Output head", match: '^lm_head\.' }

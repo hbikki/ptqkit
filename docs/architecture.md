@@ -60,7 +60,7 @@ src/ptqkit/
 ├── engines/         ways of quantizing
 │   ├── base.py          the Engine interface
 │   ├── weight_only/     e2m1, mxfp4 and nvfp4 (the rules), formats, convert (a checkpoint through one), engine
-│   └── modelopt/        engine, hf_ptq, postprocess, process, and three torch scripts
+│   └── modelopt/        engine, hf_ptq, postprocess, block_fp8, process, and three torch scripts
 ├── checkpoint/      safetensors as raw bytes: layout, dtypes, reader, writer
 ├── storage/         local paths, s3:// and hf:// behind one Store: base, local, s3, huggingface, store
 ├── hardware/        the machine and the plan: machine, plan
@@ -180,6 +180,7 @@ hold the same kind of numbers and are two schemes. Reports show both as NVFP4.
 | `test_engine_modelopt.py::test_postprocess_matches_...`      | The postprocess, against the reference script (`tests/legacy/`).          |
 | `test_engine_modelopt.py::test_dequant_fp8_...`              | FP8 to BF16, against a numpy implementation.                              |
 | `test_engine_modelopt.py::test_cuda_division_semantics_on_cpu` | The CPU division patch.                                                 |
+| `test_engine_modelopt.py::test_block_fp8_reproduces_sglangs_load_time_conversion` | The block-FP8 rule, against the torch code of SGLang's conversion. |
 | `tests/e2e/run_tiny_glm.sh` + `compare_outputs.py`           | Every GLM recipe end to end in the image; two runs are compared byte for byte. |
 
 A change to quantization code is done when these still pass. The end-to-end comparison needs the image and is

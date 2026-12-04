@@ -13,7 +13,7 @@ def test_engines_are_found_by_name():
     assert engines.names() == ("modelopt", "weight_only")
     assert engines.get("weight_only").schemes == ("mxfp4", "nvfp4_fused")
     assert engines.get("weight_only").weight_suffix == ""
-    assert engines.get("modelopt").schemes == ("nvfp4", "fp8")
+    assert engines.get("modelopt").schemes == ("nvfp4", "fp8", "fp8_block")
     assert engines.get("modelopt") is engines.get("modelopt")
     with pytest.raises(KeyError):
         engines.get("magic")
@@ -50,7 +50,21 @@ def test_shipped_model_configs():
         None,
         None,
         Derivation("uncalibrated", "mixed"),
+        Derivation("mixed"),
     ]
+    # mixed-attention: what mixed quantizes, and the output projection of every layer but the MTP layer
+    attention = glm.recipes["mixed-attention"]
+    assert attention.depends_on == ("mixed",)
+    assert dict(attention.schemes) == {
+        "nvfp4": ("experts",),
+        "fp8": ("dense_mlp",),
+        "fp8_block": ("attention_out",),
+    }
+    assert glm.members(attention, "fp8_block", real) == [
+        f"model.layers.{layer}.self_attn.o_proj" for layer in range(78)
+    ]
+    assert glm.role("model.layers.5.self_attn.o_proj.weight") == "Attention output projections"
+    assert glm.role("model.layers.5.self_attn.q_b_proj.weight") == "Attention"
     assert glm.recipes["derived"].depends_on == (
         "uncalibrated",
         "mixed",

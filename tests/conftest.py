@@ -24,6 +24,16 @@ def write_text(path, text):
         f.write(text)
 
 
+def flip_bit(ck, tensor, at=5, bit=0x10):
+    """Flip one bit of a tensor of a local checkpoint: of byte `at` of its data."""
+    info = ck.meta(tensor)
+    with open(os.path.join(ck.uri, info.file), "r+b") as file:
+        file.seek(info.offset + at)
+        byte = file.read(1)
+        file.seek(info.offset + at)
+        file.write(bytes([byte[0] ^ bit]))
+
+
 def bf16(rng, *shape, scale=0.02):
     """Random BF16 bits of the given shape, as a uint16 array."""
     return st.bf16_bits((rng.standard_normal(shape) * scale).astype(np.float32)).reshape(shape)
@@ -133,11 +143,16 @@ def tiny_glm(tmp_path, cfg=GLM_CFG, seed=3, mixed=True, calibrated=True):
     `mixed`, FP8 dense MLP: what a finished
     output of the `mixed` recipe looks like to ptqkit.verification and ptqkit.report."""
     rng = np.random.default_rng(seed)
+    attention = np.random.default_rng(
+        seed + 1000
+    )  # its own stream: the other tensors keep their values
     src, out = {}, {}
     for layer in range(79):
         p = f"model.layers.{layer}."
         common = {
             p + "self_attn.q_b_proj.weight": ("BF16", bf16(rng, 8, 16)),
+            # 2 x 2 blocks of 128 x 128, the last of each side partial
+            p + "self_attn.o_proj.weight": ("BF16", bf16(attention, 130, 200)),
             p + "input_layernorm.weight": ("BF16", bf16(rng, 16)),
         }
         src.update(common)
