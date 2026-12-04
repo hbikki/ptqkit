@@ -1,7 +1,9 @@
 # Example reports
 
 What `ptq report` writes for public checkpoints on Hugging Face. Each page is one self-contained HTML file.
-GitHub shows HTML files as source, so download a page (or clone the repository) and open it in a browser.
+
+GitHub's file view shows an HTML file as source. To see a page as a page, open it from a clone or a download,
+or serve this `docs/` folder with GitHub Pages: the pages are then under `examples/`.
 
 | Page                                                         | Recipe            | Before                 | After                                              | Result |
 | ------------------------------------------------------------ | ----------------- | ---------------------- | -------------------------------------------------- | :----: |
